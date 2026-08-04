@@ -1,0 +1,568 @@
+"""网关连接、设备列表、推送订阅与状态。"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .const import (
+    CONF_ACCESS_TOKEN,
+    CONF_DEVICES_CACHE,
+    CONF_GATEWAY_DID,
+    CONF_GROUP_ID,
+    CONF_GROUP_NAME,
+    CONF_HOST,
+    CONF_MODEL,
+    CONF_PORT,
+    CONF_REFRESH_TOKEN,
+    DOMAIN,
+    FIID_AC,
+    FIID_FLOOR,
+    FIID_FRESH,
+    FIID_HUMIDITY,
+    FIID_TEMP,
+    SERVICE_CENTRAL_AC,
+    SERVICE_FLOOR_HEAT,
+    SERVICE_FRESH_AIR,
+    SERVICE_TEMP_HUMIDITY,
+    UPDATE_INTERVAL,
+)
+from .pyleelen import AuthClient, TokenBundle
+from .pyleelen.cloud import CloudClient
+from .session import LeelenLanSession
+
+_LOGGER = logging.getLogger(__name__)
+
+EntityAdder = Callable[[list["LogicEntity"]], Awaitable[None] | None]
+
+
+@dataclass
+class LogicEntity:
+    """一个可映射到 HA 的逻辑服务。"""
+
+    did: str
+    direct_did: str
+    siid: int
+    service_type: int
+    name: str
+    room: str = ""
+    model: str = ""
+    physic_name: str = ""
+    fiids: list[int] = field(default_factory=list)
+    kind: str = ""  # climate_ac | climate_heat | fan | sensor
+
+
+def _parse_fiid_map_from_list(fiids: list) -> dict[int, dict[str, Any]]:
+    out: dict[int, dict[str, Any]] = {}
+    for item in fiids or []:
+        if not isinstance(item, dict):
+            continue
+        fiid = item.get("fiid")
+        value = item.get("value")
+        if fiid is None:
+            continue
+        if isinstance(value, dict):
+            out[int(fiid)] = value
+        else:
+            out[int(fiid)] = {"value": value}
+    return out
+
+
+def _parse_fiid_map(resp: Optional[dict]) -> dict[int, dict[str, Any]]:
+    """从 readDidsFIIDS / notifyFIIDS 回包提取 {fiid: value_dict}。"""
+    if not resp:
+        return {}
+    params = resp.get("params") or {}
+    payload = params.get("payload") if isinstance(params, dict) else None
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except json.JSONDecodeError:
+            payload = None
+    body = payload if isinstance(payload, dict) else resp
+
+    # notify: params 是单个对象
+    if isinstance(body, dict):
+        inner = body.get("params")
+        if isinstance(inner, dict) and "fiids" in inner:
+            return _parse_fiid_map_from_list(inner.get("fiids") or [])
+        if isinstance(inner, list):
+            out: dict[int, dict[str, Any]] = {}
+            for row in inner:
+                if isinstance(row, dict):
+                    out.update(_parse_fiid_map_from_list(row.get("fiids") or []))
+            return out
+    if isinstance(params, list):
+        out = {}
+        for row in params:
+            if isinstance(row, dict):
+                out.update(_parse_fiid_map_from_list(row.get("fiids") or []))
+        return out
+    return {}
+
+
+def _notify_identity(msg: dict[str, Any]) -> tuple[str, int] | None:
+    params = msg.get("params") or {}
+    payload = params.get("payload") if isinstance(params, dict) else None
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(payload, dict):
+        return None
+    inner = payload.get("params")
+    if not isinstance(inner, dict):
+        return None
+    did = str(inner.get("did") or "")
+    siid = inner.get("siid")
+    if not did or siid is None:
+        return None
+    return did, int(siid)
+
+
+def logic_entities_from_devices(devices: list[dict[str, Any]]) -> list[LogicEntity]:
+    """从 getDevices / 本地缓存提取 HA 实体（只含执行器/传感器，不含面板控制器）。"""
+    result: list[LogicEntity] = []
+    for item in devices:
+        phys = item.get("physicDevice") or {}
+        did = str(phys.get("did") or "")
+        direct = str(phys.get("directDid") or did)
+        room = str(phys.get("roomName") or "")
+        model = str(phys.get("softModel") or phys.get("model") or "")
+        physic_name = str(phys.get("name") or "")
+        for ld in item.get("logicDevices") or []:
+            st = ld.get("serviceType")
+            try:
+                st_i = int(st)
+            except (TypeError, ValueError):
+                continue
+            siid = ld.get("siid")
+            if siid is None:
+                continue
+            name = str(ld.get("logicName") or physic_name or did)
+            base = dict(
+                did=str(ld.get("did") or did),
+                direct_did=str(ld.get("directDid") or direct),
+                siid=int(siid),
+                service_type=st_i,
+                name=name,
+                room=room,
+                model=model,
+                physic_name=physic_name,
+            )
+            if st_i == SERVICE_CENTRAL_AC:
+                result.append(LogicEntity(**base, fiids=[FIID_AC], kind="climate_ac"))
+            elif st_i == SERVICE_FRESH_AIR:
+                result.append(LogicEntity(**base, fiids=[FIID_FRESH], kind="fan"))
+            elif st_i == SERVICE_FLOOR_HEAT:
+                result.append(LogicEntity(**base, fiids=[FIID_FLOOR], kind="climate_heat"))
+            elif st_i == SERVICE_TEMP_HUMIDITY:
+                result.append(
+                    LogicEntity(
+                        **base, fiids=[FIID_TEMP, FIID_HUMIDITY], kind="sensor"
+                    )
+                )
+    return result
+
+
+class LeelenLanCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
+    """长连接订阅推送 + 低频轮询兜底。"""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=DOMAIN,
+            update_interval=UPDATE_INTERVAL,
+        )
+        self.entry = entry
+        self.group_id = str(entry.data[CONF_GROUP_ID])
+        self.group_name = str(entry.data.get(CONF_GROUP_NAME) or self.group_id)
+        self.gateway_did = str(entry.data[CONF_GATEWAY_DID])
+        self.host = str(entry.data[CONF_HOST])
+        self.port = int(entry.data[CONF_PORT])
+        self.model = str(entry.data.get(CONF_MODEL) or "")
+        self.entities: list[LogicEntity] = []
+        self.present_keys: set[str] = set()
+        self.created_keys: set[str] = set()
+        self._adders: list[EntityAdder] = []
+        self._session: Optional[LeelenLanSession] = None
+        self._lock = threading.Lock()
+        self._hb_stop = threading.Event()
+        self._hb_thread: Optional[threading.Thread] = None
+
+    def state_key(self, ent: LogicEntity) -> str:
+        return f"{ent.did}:{ent.siid}:{ent.service_type}"
+
+    def is_present(self, ent: LogicEntity) -> bool:
+        return self.state_key(ent) in self.present_keys
+
+    def register_entity_adder(self, adder: EntityAdder) -> None:
+        self._adders.append(adder)
+
+    def ensure_client(self) -> LeelenLanSession:
+        with self._lock:
+            if self._session is not None:
+                return self._session
+            session = LeelenLanSession(
+                self.host, self.port, self.gateway_did, self.group_id
+            )
+            session.set_notify_callback(self._on_notify)
+            session.connect_and_login()
+            self._session = session
+            self._start_heartbeat()
+            return session
+
+    def _start_heartbeat(self) -> None:
+        self._hb_stop.clear()
+        if self._hb_thread and self._hb_thread.is_alive():
+            return
+
+        def _loop() -> None:
+            while not self._hb_stop.wait(7.0):
+                try:
+                    with self._lock:
+                        sess = self._session
+                    # 断线后 session 可能被清空：持续重试，网络恢复即可拉起
+                    if sess is None or not sess._connected.is_set():
+                        self._reconnect()
+                        continue
+                    if sess._reader is None or not sess._reader.is_alive():
+                        self._reconnect()
+                        continue
+                    sess.heartbeat()
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("heartbeat failed: %s", err)
+                    self._reconnect()
+
+        self._hb_thread = threading.Thread(
+            target=_loop, name="leelen-lan-heartbeat", daemon=True
+        )
+        self._hb_thread.start()
+
+    def _reconnect(self) -> None:
+        with self._lock:
+            if self._session:
+                try:
+                    self._session.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._session = None
+            try:
+                session = LeelenLanSession(
+                    self.host, self.port, self.gateway_did, self.group_id
+                )
+                session.set_notify_callback(self._on_notify)
+                session.connect_and_login()
+                self._session = session
+                items = self._subscribe_payload()
+                if items:
+                    session.subscribe(items)
+                _LOGGER.info("reconnected and resubscribed %s topics", len(items))
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("reconnect failed: %s", err)
+
+    def close(self) -> None:
+        self._hb_stop.set()
+        with self._lock:
+            if self._session:
+                try:
+                    self._session.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._session = None
+
+    def load_devices(
+        self, *, force_cloud: bool = False
+    ) -> tuple[list[LogicEntity], Optional[TokenBundle], Optional[list]]:
+        """默认只用本地缓存；force_cloud=True 时才拉云端（手动同步）。"""
+        cached = self.entry.data.get(CONF_DEVICES_CACHE)
+        if not force_cloud:
+            if isinstance(cached, list) and cached:
+                entities = logic_entities_from_devices(cached)
+                if not entities:
+                    _LOGGER.warning("cached device list has no supported entities")
+                return entities, None, None
+            raise RuntimeError("本地无设备缓存，请在集成选项中「同步设备列表」或重新登录")
+
+        access = self.entry.data.get(CONF_ACCESS_TOKEN)
+        refresh = self.entry.data.get(CONF_REFRESH_TOKEN)
+        if not access:
+            raise RuntimeError("缺少 access token，请重新登录")
+
+        token = str(access)
+        refreshed: Optional[TokenBundle] = None
+        if refresh:
+            try:
+                auth = AuthClient()
+                refreshed = auth.refresh_token(
+                    TokenBundle(access_token=token, refresh_token=str(refresh))
+                )
+                token = refreshed.access_token
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("refresh token failed, use existing: %s", err)
+
+        cloud = CloudClient(token)
+        devices = cloud.get_devices(gateway_did=self.gateway_did)
+        entities = logic_entities_from_devices(devices)
+        if not entities:
+            _LOGGER.warning("cloud returned no supported logic entities")
+        return entities, refreshed, devices
+
+    def _subscribe_payload(self) -> list[dict[str, Any]]:
+        uniq: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for e in self.entities:
+            if self.state_key(e) not in self.present_keys:
+                continue
+            key = f"{e.did}:{e.siid}"
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append({"did": e.did, "siid": e.siid})
+        return uniq
+
+    def subscribe_entities(self) -> None:
+        uniq = self._subscribe_payload()
+        if not uniq:
+            return
+        with self._lock:
+            sess = self._session
+        if not sess:
+            sess = self.ensure_client()
+        sess.subscribe(uniq)
+        _LOGGER.info("subscribed %s actuator/sensor topics (push)", len(uniq))
+
+    def _apply_fiid_patches(self, patches: dict[str, dict[str, Any]]) -> None:
+        """在事件循环中合并 fiid 状态。"""
+
+        def _apply() -> None:
+            data = dict(self.data or {})
+            for key, fmap in patches.items():
+                cur = dict(data.get(key) or {})
+                old_fiids = dict(cur.get("_fiids") or {})
+                old_fiids.update(fmap)
+                merged = dict(cur)
+                for _fid, val in fmap.items():
+                    if isinstance(val, dict):
+                        merged.update(val)
+                merged["_fiids"] = old_fiids
+                data[key] = merged
+            self.async_set_updated_data(data)
+
+        self.hass.loop.call_soon_threadsafe(_apply)
+
+    def _on_notify(self, msg: dict[str, Any]) -> None:
+        """只处理已订阅执行器/传感器的上报。"""
+        ident = _notify_identity(msg)
+        if not ident:
+            return
+        did, siid = ident
+        fiid_map = _parse_fiid_map(msg)
+        if not fiid_map:
+            return
+
+        matched = [
+            e
+            for e in self.entities
+            if e.did == did
+            and e.siid == siid
+            and self.state_key(e) in self.present_keys
+        ]
+        if not matched:
+            return
+        patches = {self.state_key(ent): fiid_map for ent in matched}
+        self._apply_fiid_patches(patches)
+
+    def read_entity_state(self, ent: LogicEntity) -> dict[str, Any]:
+        with self._lock:
+            sess = self._session
+        if sess is None:
+            sess = self.ensure_client()
+        try:
+            resp = sess.read_fiids(
+                device_did=ent.did, siid=ent.siid, fiids=list(ent.fiids)
+            )
+        except Exception:
+            self._reconnect()
+            with self._lock:
+                sess = self._session
+            if sess is None:
+                raise
+            resp = sess.read_fiids(
+                device_did=ent.did, siid=ent.siid, fiids=list(ent.fiids)
+            )
+        fiid_map = _parse_fiid_map(resp)
+        # read 回包是 list，需按 did/siid 过滤
+        params = (resp or {}).get("params") or {}
+        payload = params.get("payload") if isinstance(params, dict) else None
+        if isinstance(payload, dict):
+            rows = payload.get("params")
+            if isinstance(rows, list):
+                fiid_map = {}
+                for row in rows:
+                    if (
+                        isinstance(row, dict)
+                        and row.get("did") == ent.did
+                        and int(row.get("siid") or -1) == ent.siid
+                    ):
+                        fiid_map.update(
+                            _parse_fiid_map_from_list(row.get("fiids") or [])
+                        )
+        merged: dict[str, Any] = {}
+        for fiid in ent.fiids:
+            val = fiid_map.get(fiid) or {}
+            merged.update(val)
+        merged["_fiids"] = fiid_map
+        return merged
+
+    def control(
+        self,
+        ent: LogicEntity,
+        *,
+        fiid: int,
+        on: Optional[int] = None,
+        gear: Optional[int] = None,
+        set_temp: Optional[int] = None,
+        mode: Optional[int] = None,
+        wind_speed: Optional[int] = None,
+    ) -> None:
+        with self._lock:
+            sess = self._session
+        if sess is None:
+            sess = self.ensure_client()
+        try:
+            sess.ctrl_switch(
+                device_did=ent.did,
+                siid=ent.siid,
+                fiid=fiid,
+                on=on,
+                gear=gear,
+                set_temp=set_temp,
+                mode=mode,
+                wind_speed=wind_speed,
+            )
+        except Exception:
+            self._reconnect()
+            with self._lock:
+                sess = self._session
+            if sess is None:
+                raise
+            sess.ctrl_switch(
+                device_did=ent.did,
+                siid=ent.siid,
+                fiid=fiid,
+                on=on,
+                gear=gear,
+                set_temp=set_temp,
+                mode=mode,
+                wind_speed=wind_speed,
+            )
+
+    async def async_config_load_devices(self, *, force_cloud: bool = False) -> None:
+        entities, refreshed, devices = await self.hass.async_add_executor_job(
+            lambda: self.load_devices(force_cloud=force_cloud)
+        )
+        self.entities = entities
+        self.present_keys = {self.state_key(e) for e in entities}
+        new_data = {**self.entry.data}
+        if refreshed is not None:
+            new_data[CONF_ACCESS_TOKEN] = refreshed.access_token
+            new_data[CONF_REFRESH_TOKEN] = refreshed.refresh_token
+        if devices is not None:
+            new_data[CONF_DEVICES_CACHE] = devices
+        if new_data != dict(self.entry.data):
+            self.hass.config_entries.async_update_entry(self.entry, data=new_data)
+
+    async def async_setup_session(self) -> None:
+        await self.hass.async_add_executor_job(self.ensure_client)
+        await self.hass.async_add_executor_job(self.subscribe_entities)
+
+    async def async_manual_sync(self) -> dict[str, int]:
+        entities, refreshed, devices = await self.hass.async_add_executor_job(
+            lambda: self.load_devices(force_cloud=True)
+        )
+        self.entities = entities
+        self.present_keys = {self.state_key(e) for e in entities}
+        new_data = {**self.entry.data}
+        if refreshed is not None:
+            new_data[CONF_ACCESS_TOKEN] = refreshed.access_token
+            new_data[CONF_REFRESH_TOKEN] = refreshed.refresh_token
+        if devices is not None:
+            new_data[CONF_DEVICES_CACHE] = devices
+        if new_data != dict(self.entry.data):
+            self.hass.config_entries.async_update_entry(self.entry, data=new_data)
+
+        new_logic = [
+            e for e in self.entities if self.state_key(e) not in self.created_keys
+        ]
+        if new_logic:
+            for adder in self._adders:
+                result = adder(new_logic)
+                if hasattr(result, "__await__"):
+                    await result  # type: ignore[misc]
+        await self.hass.async_add_executor_job(self.subscribe_entities)
+
+        missing = len(self.created_keys - self.present_keys)
+        _LOGGER.info(
+            "manual sync: cloud=%s created=%s added=%s missing=%s",
+            len(self.entities),
+            len(self.created_keys),
+            len(new_logic),
+            missing,
+        )
+        await self.async_request_refresh()
+        self.async_update_listeners()
+        return {
+            "cloud": len(self.entities),
+            "added": len(new_logic),
+            "missing": missing,
+        }
+
+    async def _async_update_data(self) -> dict[str, dict[str, Any]]:
+        """主动读取全部执行器/传感器状态。
+
+        推送只在变化时到达；设备本来就开着时不会推，所以启动后和定期兜底都要 read。
+        """
+        if not self.entities:
+            await self.async_config_load_devices()
+
+        def _poll() -> dict[str, dict[str, Any]]:
+            data: dict[str, dict[str, Any]] = dict(self.data or {})
+            errors = 0
+            active = [e for e in self.entities if self.state_key(e) in self.present_keys]
+            if not active:
+                return data
+            for ent in active:
+                key = self.state_key(ent)
+                try:
+                    data[key] = self.read_entity_state(ent)
+                    time.sleep(0.03)
+                except Exception as err:  # noqa: BLE001
+                    errors += 1
+                    _LOGGER.warning("read %s failed: %s", key, err)
+            if errors and errors == len(active) and not any(
+                k for k in data if k in {self.state_key(e) for e in active}
+            ):
+                raise UpdateFailed("全部设备状态读取失败")
+            _LOGGER.debug(
+                "polled %s entities, errors=%s", len(active), errors
+            )
+            return data
+
+        return await self.hass.async_add_executor_job(_poll)
+
+    def get_state(self, ent: LogicEntity) -> dict[str, Any]:
+        if not self.data:
+            return {}
+        return self.data.get(self.state_key(ent)) or {}

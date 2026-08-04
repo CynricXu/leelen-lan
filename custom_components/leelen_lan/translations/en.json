@@ -1,0 +1,76 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Leelen account",
+        "description": "Enter the phone number registered with the Leelen / Xiaoli app. A login SMS will be sent.",
+        "data": {
+          "phone": "Phone number"
+        }
+      },
+      "code": {
+        "title": "SMS verification",
+        "description": "Enter the SMS code sent to {phone}.",
+        "data": {
+          "code": "Verification code"
+        }
+      },
+      "home": {
+        "title": "Select home",
+        "description": "Choose a home. Next step auto-discovers the gateway (cloud DID + LAN mDNS/port scan). No IP entry needed.",
+        "data": {
+          "group_id": "Home"
+        }
+      },
+      "gateway": {
+        "title": "Select gateway",
+        "description": "Auto-discovered {count} gateway(s). After setup, climate/fan/sensor entities are created automatically.",
+        "data": {
+          "gateway_did": "Gateway"
+        }
+      }
+    },
+    "error": {
+      "sms_failed": "Failed to send SMS. Check the phone number, or try again later (image captcha may be required).",
+      "login_failed": "Login failed. Check the verification code.",
+      "no_homes": "No homes found on this account.",
+      "no_gateway": "No gateway found on the LAN. Ensure HA and the gateway share the same L2 network, and the home has a 2004-class gateway.",
+      "gateway_required": "Select a gateway.",
+      "cannot_connect": "Could not complete LAN handshake with the gateway."
+    },
+    "abort": {
+      "already_configured": "This home/gateway is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Leelen LAN options",
+        "description": "Device list is stored locally. Sync only when devices change. Re-login when cloud token expires (LAN control still works without cloud).",
+        "data": {
+          "resync_devices": "Sync device list from cloud now",
+          "relogin": "Re-login (SMS) to refresh token"
+        }
+      },
+      "relogin": {
+        "title": "Re-login",
+        "description": "Send a new SMS code to refresh cloud tokens. LAN gateway control does not require cloud once devices are cached.",
+        "data": {
+          "phone": "Phone number"
+        }
+      },
+      "relogin_code": {
+        "title": "SMS verification",
+        "description": "Enter the SMS code sent to {phone}.",
+        "data": {
+          "code": "Verification code"
+        }
+      }
+    },
+    "error": {
+      "sync_failed": "Sync failed. Re-login if the token expired, then try again.",
+      "sms_failed": "Failed to send SMS.",
+      "login_failed": "Login failed. Check the verification code."
+    }
+  }
+}
