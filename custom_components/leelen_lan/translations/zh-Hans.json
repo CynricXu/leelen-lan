@@ -46,9 +46,11 @@
     "step": {
       "init": {
         "title": "Leelen LAN 选项",
-        "description": "设备列表保存在本地。日常控制不走云端；仅在增删设备时同步。token 过期时用「重新登录」刷新（局域网控制本身不依赖云端）。",
+        "description": "设备列表保存在本地。网关 DHCP 换 IP 后：可直接改「网关 IP」提交，或勾选「重新发现」。集成初始化失败时也可改 IP。token 过期时用「重新登录」。",
         "data": {
+          "gateway_host": "网关 IP（已知新地址可直接填写并提交）",
           "resync_devices": "立即从云端同步设备列表",
+          "rediscover_gateway": "重新发现网关（扫描局域网更新 IP）",
           "relogin": "重新登录（短信）以刷新 token"
         }
       },
@@ -69,6 +71,8 @@
     },
     "error": {
       "sync_failed": "同步失败。若 token 过期请先重新登录再同步。",
+      "rediscover_failed": "未找到网关。请直接填写新 IP 提交，或确认 HA 能访问网关 TCP 49853 后再扫描。",
+      "rediscover_connect_failed": "已找到网关但连接失败，请稍后再试。",
       "sms_failed": "发送短信失败。",
       "login_failed": "登录失败，请检查验证码。"
     }

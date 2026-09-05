@@ -1,11 +1,15 @@
 {
   "domain": "leelen_lan",
   "name": "Leelen LAN",
-  "codeowners": ["@CynricXu"],
+  "codeowners": [
+    "@CynricXu"
+  ],
   "config_flow": true,
   "documentation": "https://github.com/CynricXu/leelen-lan",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/CynricXu/leelen-lan/issues",
-  "requirements": ["pycryptodome>=3.19.0"],
-  "version": "1.0.0"
+  "requirements": [
+    "pycryptodome>=3.19.0"
+  ],
+  "version": "1.0.1"
 }

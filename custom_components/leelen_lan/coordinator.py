@@ -30,6 +30,7 @@ from .const import (
     FIID_FRESH,
     FIID_HUMIDITY,
     FIID_TEMP,
+    REDISCOVER_BACKOFF_SECONDS,
     SERVICE_CENTRAL_AC,
     SERVICE_FLOOR_HEAT,
     SERVICE_FRESH_AIR,
@@ -38,6 +39,7 @@ from .const import (
 )
 from .pyleelen import AuthClient, TokenBundle
 from .pyleelen.cloud import CloudClient
+from .pyleelen.client import discover_mdns
 from .session import LeelenLanSession
 
 _LOGGER = logging.getLogger(__name__)
@@ -200,6 +202,9 @@ class LeelenLanCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._lock = threading.Lock()
         self._hb_stop = threading.Event()
         self._hb_thread: Optional[threading.Thread] = None
+        self._rediscover_next_ts = 0.0
+        self._rediscover_backoff_idx = 0
+        self._rediscover_busy = False
 
     def state_key(self, ent: LogicEntity) -> str:
         return f"{ent.did}:{ent.siid}:{ent.service_type}"
@@ -250,7 +255,199 @@ class LeelenLanCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
         self._hb_thread.start()
 
+    def _reset_rediscover_backoff(self) -> None:
+        self._rediscover_backoff_idx = 0
+        self._rediscover_next_ts = 0.0
+
+    def _schedule_rediscover_backoff(self) -> None:
+        delays = REDISCOVER_BACKOFF_SECONDS
+        idx = min(self._rediscover_backoff_idx, len(delays) - 1)
+        delay = delays[idx]
+        self._rediscover_backoff_idx = min(idx + 1, len(delays) - 1)
+        self._rediscover_next_ts = time.monotonic() + delay
+        _LOGGER.debug("gateway rediscover next attempt in %ss", delay)
+
+    def _persist_gateway_endpoint(self, host: str, port: int) -> None:
+        """更新内存与 config entry 中的 host/port（可从任意线程调用）。"""
+        old_host, old_port = self.host, self.port
+        self.host = host
+        self.port = int(port)
+
+        def _update() -> None:
+            new_data = {**self.entry.data, CONF_HOST: host, CONF_PORT: int(port)}
+            if new_data != dict(self.entry.data):
+                self.hass.config_entries.async_update_entry(self.entry, data=new_data)
+
+        try:
+            self.hass.loop.call_soon_threadsafe(_update)
+        except RuntimeError:
+            _update()
+        if old_host != host or int(old_port) != int(port):
+            _LOGGER.info(
+                "gateway endpoint updated %s:%s -> %s:%s (did=%s)",
+                old_host,
+                old_port,
+                host,
+                port,
+                self.gateway_did,
+            )
+
+    def _find_gateway_on_lan(
+        self,
+        *,
+        allow_scan: bool = True,
+        hint_hosts: Optional[list[str]] = None,
+    ) -> Optional[dict[str, Any]]:
+        """按 DID 发现网关：先 mDNS，再可选子网扫描。"""
+        import ipaddress
+
+        from .pyleelen.discover import (
+            GATEWAY_LAN_PORT,
+            discovery_cidrs,
+            probe_bind,
+            scan_gateways,
+        )
+
+        did = self.gateway_did
+        did_l = did.lower()
+        hints = [
+            h.strip()
+            for h in [*(hint_hosts or []), self.host]
+            if h and str(h).strip()
+        ]
+        hints = list(dict.fromkeys(hints))
+
+        def _match(item: dict[str, Any]) -> bool:
+            return (
+                str(item.get("did") or "").lower() == did_l
+                and bool(item.get("host"))
+                and bool(item.get("port"))
+            )
+
+        # 已知 IP：先直接 probe，避免整网扫描被 Docker/网段探测拖死
+        for host in hints:
+            _LOGGER.info(
+                "gateway rediscover probe %s:%s did=%s",
+                host,
+                GATEWAY_LAN_PORT,
+                did,
+            )
+            try:
+                if probe_bind(host, GATEWAY_LAN_PORT, did, self.group_id):
+                    return {
+                        "did": did,
+                        "host": host,
+                        "port": GATEWAY_LAN_PORT,
+                        "source": "hint",
+                    }
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("gateway probe %s failed: %s", host, err)
+
+        try:
+            for item in discover_mdns(6.0, quiet=True):
+                if _match(item):
+                    item = dict(item)
+                    item["source"] = item.get("source") or "mdns"
+                    _LOGGER.info(
+                        "gateway rediscover via mdns %s:%s",
+                        item.get("host"),
+                        item.get("port"),
+                    )
+                    return item
+        except OSError as err:
+            _LOGGER.info("mdns rediscover unavailable: %s", err)
+
+        if not allow_scan:
+            return None
+
+        # Docker 网桥上 discovery_cidrs() 可能为空：用已保存/提示 IP 推断 /24
+        cidrs = discovery_cidrs()
+        if not cidrs:
+            for seed in hints:
+                try:
+                    cidrs.append(
+                        str(ipaddress.ip_interface(f"{seed}/24").network)
+                    )
+                except ValueError:
+                    continue
+            cidrs = list(dict.fromkeys(cidrs))
+        if not cidrs:
+            _LOGGER.warning(
+                "gateway rediscover: no LAN cidrs (host=%s), cannot scan", self.host
+            )
+            return None
+
+        _LOGGER.info(
+            "gateway rediscover scan cidrs=%s hints=%s did=%s",
+            cidrs,
+            hints,
+            did,
+        )
+        try:
+            located = scan_gateways(
+                self.group_id,
+                [did],
+                cidrs=cidrs,
+                hint_hosts=hints or None,
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("gateway scan failed: %s", err)
+            return None
+        for item in located:
+            if _match(item):
+                _LOGGER.info(
+                    "gateway rediscover via scan %s:%s",
+                    item.get("host"),
+                    item.get("port"),
+                )
+                return item
+        _LOGGER.warning(
+            "gateway rediscover not found did=%s cidrs=%s", did, cidrs
+        )
+        return None
+
+    def _connect_session_locked(self) -> bool:
+        """在已持有 _lock 且 _session 为空时尝试连接。成功返回 True。"""
+        try:
+            session = LeelenLanSession(
+                self.host, self.port, self.gateway_did, self.group_id
+            )
+            session.set_notify_callback(self._on_notify)
+            session.connect_and_login()
+            self._session = session
+            try:
+                items = self._subscribe_payload()
+                if items:
+                    session.subscribe(items)
+                _LOGGER.info("reconnected and resubscribed %s topics", len(items))
+            except Exception as sub_err:  # noqa: BLE001
+                _LOGGER.warning("subscribe after connect failed: %s", sub_err)
+            self._reset_rediscover_backoff()
+            return True
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("reconnect failed %s:%s: %s", self.host, self.port, err)
+            self._session = None
+            return False
+
+    def _try_connect(self, *, retries: int = 3, delay: float = 1.5) -> bool:
+        """关闭旧会话并重连；不在持锁时 sleep。"""
+        for attempt in range(max(1, retries)):
+            if attempt:
+                time.sleep(delay)
+            with self._lock:
+                if self._session:
+                    try:
+                        self._session.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._session = None
+                if self._connect_session_locked():
+                    return True
+        return False
+
     def _reconnect(self) -> None:
+        if self._rediscover_busy:
+            return
         with self._lock:
             if self._session:
                 try:
@@ -258,19 +455,127 @@ class LeelenLanCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 except Exception:  # noqa: BLE001
                     pass
                 self._session = None
-            try:
-                session = LeelenLanSession(
-                    self.host, self.port, self.gateway_did, self.group_id
+            if self._connect_session_locked():
+                return
+            now = time.monotonic()
+            if now < self._rediscover_next_ts:
+                _LOGGER.debug(
+                    "gateway rediscover deferred (%.0fs left)",
+                    self._rediscover_next_ts - now,
                 )
-                session.set_notify_callback(self._on_notify)
-                session.connect_and_login()
-                self._session = session
-                items = self._subscribe_payload()
-                if items:
-                    session.subscribe(items)
-                _LOGGER.info("reconnected and resubscribed %s topics", len(items))
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("reconnect failed: %s", err)
+                return
+            # 防止并发发现叠扫
+            self._rediscover_next_ts = now + 3600
+
+        hit = self._find_gateway_on_lan(allow_scan=True)
+        with self._lock:
+            if hit:
+                self._persist_gateway_endpoint(str(hit["host"]), int(hit["port"]))
+                if self._connect_session_locked():
+                    return
+            self._schedule_rediscover_backoff()
+
+    def rediscover_gateway(
+        self, *, hint_hosts: Optional[list[str]] = None
+    ) -> dict[str, Any]:
+        """手动立即重发现（忽略退避）。供选项调用。"""
+        old_host, old_port = self.host, self.port
+        self._rediscover_busy = True
+        try:
+            with self._lock:
+                sess = self._session
+                session_ok = bool(
+                    sess is not None and sess._connected.is_set()
+                )
+
+            hit = self._find_gateway_on_lan(
+                allow_scan=True, hint_hosts=hint_hosts
+            )
+            if not hit:
+                if session_ok:
+                    # 扫描偶发失败，但不拆掉现有可用连接
+                    return {
+                        "ok": True,
+                        "host": old_host,
+                        "port": old_port,
+                        "changed": False,
+                        "source": "session",
+                        "reason": "session_kept",
+                    }
+                self._schedule_rediscover_backoff()
+                return {
+                    "ok": False,
+                    "host": old_host,
+                    "port": old_port,
+                    "changed": False,
+                    "reason": "not_found",
+                }
+
+            new_host = str(hit["host"])
+            new_port = int(hit["port"])
+            changed = new_host != old_host or new_port != int(old_port)
+
+            # 地址未变且会话正常：不要先关再开（网关容易 Connection reset）
+            if not changed and session_ok:
+                self._reset_rediscover_backoff()
+                return {
+                    "ok": True,
+                    "host": new_host,
+                    "port": new_port,
+                    "changed": False,
+                    "source": hit.get("source") or "scan",
+                    "reason": "unchanged",
+                }
+
+            # 扫描里的 probe_bind 刚碰过网关，稍等再正式登录
+            time.sleep(1.2)
+            self._persist_gateway_endpoint(new_host, new_port)
+            ok = self._try_connect(retries=3, delay=1.5)
+            if ok:
+                return {
+                    "ok": True,
+                    "host": new_host,
+                    "port": new_port,
+                    "changed": changed,
+                    "source": hit.get("source") or "scan",
+                    "reason": "connected",
+                }
+
+            # 地址已写回时仍算成功：心跳会接着重连（你看到的可控多半是这种情况）
+            if changed:
+                self._reset_rediscover_backoff()
+                _LOGGER.info(
+                    "gateway endpoint saved %s:%s; connect pending via heartbeat",
+                    new_host,
+                    new_port,
+                )
+                return {
+                    "ok": True,
+                    "host": new_host,
+                    "port": new_port,
+                    "changed": True,
+                    "source": hit.get("source") or "scan",
+                    "reason": "endpoint_updated",
+                    "pending": True,
+                }
+
+            self._schedule_rediscover_backoff()
+            return {
+                "ok": False,
+                "host": new_host,
+                "port": new_port,
+                "changed": False,
+                "reason": "connect_failed",
+            }
+        finally:
+            self._rediscover_busy = False
+
+    async def async_rediscover_gateway(
+        self, *, hint_hosts: Optional[list[str]] = None
+    ) -> dict[str, Any]:
+        return await self.hass.async_add_executor_job(
+            lambda: self.rediscover_gateway(hint_hosts=hint_hosts)
+        )
 
     def close(self) -> None:
         self._hb_stop.set()

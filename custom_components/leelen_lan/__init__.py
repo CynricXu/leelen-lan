@@ -44,8 +44,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info("Leelen LAN devices loaded: %s", len(coordinator.entities))
         await coordinator.async_setup_session()
     except Exception as err:
-        coordinator.close()
-        raise ConfigEntryNotReady(f"初始化失败: {err}") from err
+        # DHCP 换 IP 时旧地址会 Host is unreachable：启动时尝试一次按 DID 重发现
+        _LOGGER.warning("Leelen LAN setup session failed (%s); trying rediscover", err)
+        try:
+            result = await coordinator.async_rediscover_gateway()
+            if result.get("ok") and (
+                result.get("changed") or result.get("pending") or result.get("reason") == "connected"
+            ):
+                await coordinator.async_setup_session()
+            else:
+                raise err
+        except Exception as err2:
+            coordinator.close()
+            raise ConfigEntryNotReady(f"初始化失败: {err2}") from err2
 
     if not coordinator.entities:
         coordinator.close()

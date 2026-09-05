@@ -46,9 +46,11 @@
     "step": {
       "init": {
         "title": "Leelen LAN options",
-        "description": "Device list is stored locally. Sync only when devices change. Re-login when cloud token expires (LAN control still works without cloud).",
+        "description": "Device list is local. If the gateway DHCP IP changed: enter the new IP and submit, or use Rediscover. Works even when setup failed. Re-login refreshes cloud tokens.",
         "data": {
+          "gateway_host": "Gateway IP (enter new address and submit if known)",
           "resync_devices": "Sync device list from cloud now",
+          "rediscover_gateway": "Rediscover gateway on LAN (scan)",
           "relogin": "Re-login (SMS) to refresh token"
         }
       },
@@ -69,6 +71,8 @@
     },
     "error": {
       "sync_failed": "Sync failed. Re-login if the token expired, then try again.",
+      "rediscover_failed": "Gateway not found. Enter the new IP above and submit, or ensure HA can reach TCP 49853 on the gateway before scanning.",
+      "rediscover_connect_failed": "Gateway was found but the connection failed. Try again in a moment.",
       "sms_failed": "Failed to send SMS.",
       "login_failed": "Login failed. Check the verification code."
     }

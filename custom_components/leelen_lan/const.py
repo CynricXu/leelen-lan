@@ -19,11 +19,19 @@ CONF_CLIENT_ID = "client_id"
 CONF_MODEL = "model"
 CONF_DEVICES_CACHE = "devices_cache"
 CONF_RELOGIN = "relogin"
+CONF_REDISCOVER_GATEWAY = "rediscover_gateway"
+CONF_GATEWAY_HOST = "gateway_host"
+
+# 固件写死的局域网控制端口
+GATEWAY_LAN_PORT = 49853
 
 DEFAULT_DISCOVER_TIMEOUT = 8.0
 # 日常靠执行器推送；轮询兜底（已开着的设备不会反复推送，需主动读一次）
 UPDATE_INTERVAL = timedelta(seconds=60)
 CONF_RESYNC_DEVICES = "resync_devices"
+
+# 自动重发现退避（秒）：避免网关离线时反复全网扫描
+REDISCOVER_BACKOFF_SECONDS = (60, 120, 300, 900, 1800)
 
 # 优先接入「执行器/中央模块」；面板控制器不建实体，但要订阅上报
 SERVICE_PANEL_AC = 8254

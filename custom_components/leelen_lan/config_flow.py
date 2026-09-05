@@ -24,16 +24,20 @@ from .const import (
     CONF_CODE,
     CONF_DEVICES_CACHE,
     CONF_GATEWAY_DID,
+    CONF_GATEWAY_HOST,
     CONF_GROUP_ID,
     CONF_GROUP_NAME,
     CONF_MODEL,
     CONF_PHONE,
     CONF_REFRESH_TOKEN,
+    CONF_REDISCOVER_GATEWAY,
     CONF_RELOGIN,
     CONF_RESYNC_DEVICES,
     DOMAIN,
     DEFAULT_DISCOVER_TIMEOUT,
+    GATEWAY_LAN_PORT,
 )
+from .coordinator import LeelenLanCoordinator
 from .pyleelen import AuthClient, LeelenLanClient
 from .pyleelen.cloud import CloudClient
 from .pyleelen.discover import (
@@ -332,22 +336,136 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class OptionsFlowHandler(config_entries.OptionsFlow):
-    """选项：同步设备列表 / 重新登录。"""
+    """选项：同步设备列表 / 重新发现网关 / 重新登录。"""
 
     def __init__(self) -> None:
         self._auth = AuthClient()
         self._verify_sign: str | None = None
         self._phone: str | None = None
 
+    def _get_or_make_coordinator(self) -> LeelenLanCoordinator:
+        """集成未就绪时 hass.data 里没有 coordinator，仍允许手动改 IP / 重发现。"""
+        data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+        if data and "coordinator" in data:
+            return data["coordinator"]
+        _LOGGER.info(
+            "options: no live coordinator (entry not ready); using ephemeral one"
+        )
+        return LeelenLanCoordinator(self.hass, self.config_entry)
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         errors: dict[str, str] = {}
+        current_host = str(self.config_entry.data.get(CONF_HOST) or "")
 
         if user_input is not None:
             if user_input.get(CONF_RELOGIN):
                 return await self.async_step_relogin()
-            if user_input.get(CONF_RESYNC_DEVICES):
+
+            manual_host = str(user_input.get(CONF_GATEWAY_HOST) or "").strip()
+            # 已知新 IP：直接写回并 reload（初始化失败时「重新发现」以前会假失败）
+            if manual_host and manual_host != current_host:
+                new_data = {
+                    **dict(self.config_entry.data),
+                    CONF_HOST: manual_host,
+                    CONF_PORT: GATEWAY_LAN_PORT,
+                }
+                self.hass.config_entries.async_update_entry(
+                    self.config_entry, data=new_data
+                )
+                async_create_notification(
+                    self.hass,
+                    f"网关地址已更新为 {manual_host}:{GATEWAY_LAN_PORT}，正在重新加载集成。",
+                    title="Leelen LAN",
+                    notification_id=(
+                        f"leelen_lan_rediscover_{self.config_entry.entry_id}"
+                    ),
+                )
+                await self.hass.config_entries.async_reload(
+                    self.config_entry.entry_id
+                )
+                return self.async_create_entry(title="", data={})
+
+            if user_input.get(CONF_REDISCOVER_GATEWAY):
+                ephemeral = False
+                coordinator: LeelenLanCoordinator | None = None
+                try:
+                    data = self.hass.data.get(DOMAIN, {}).get(
+                        self.config_entry.entry_id
+                    )
+                    ephemeral = not (data and "coordinator" in data)
+                    coordinator = self._get_or_make_coordinator()
+                    hints = [manual_host] if manual_host else None
+                    result = await coordinator.async_rediscover_gateway(
+                        hint_hosts=hints
+                    )
+                    if result.get("ok"):
+                        hostport = f"{result.get('host')}:{result.get('port')}"
+                        if result.get("pending"):
+                            tip = (
+                                f"网关地址已更新为 {hostport}。"
+                                "当前瞬时连接被网关断开，心跳会自动重连。"
+                            )
+                        elif result.get("changed"):
+                            tip = f"网关已连接：{hostport}（地址已更新）"
+                        elif result.get("reason") in ("unchanged", "session_kept"):
+                            tip = f"网关正常：{hostport}（无需更新）"
+                        else:
+                            tip = f"网关已连接：{hostport}"
+                        async_create_notification(
+                            self.hass,
+                            tip,
+                            title="Leelen LAN",
+                            notification_id=(
+                                f"leelen_lan_rediscover_{self.config_entry.entry_id}"
+                            ),
+                        )
+                        if ephemeral or result.get("changed") or result.get("pending"):
+                            await self.hass.config_entries.async_reload(
+                                self.config_entry.entry_id
+                            )
+                        return self.async_create_entry(title="", data={})
+                    reason = result.get("reason") or "not_found"
+                    if reason == "connect_failed":
+                        errors["base"] = "rediscover_connect_failed"
+                        tip = (
+                            f"已找到网关 {result.get('host')}:{result.get('port')}，"
+                            "但连接失败，请稍后重试。"
+                        )
+                    else:
+                        errors["base"] = "rediscover_failed"
+                        tip = (
+                            "未在局域网找到网关（需 TCP 49853 可达且 DID 匹配）。"
+                            "可在上方直接填写新 IP（如 192.168.50.69）后提交；"
+                            "或确认 HA 容器与网关同一网段后重试扫描。"
+                        )
+                    async_create_notification(
+                        self.hass,
+                        tip,
+                        title="Leelen LAN",
+                        notification_id=(
+                            f"leelen_lan_rediscover_{self.config_entry.entry_id}"
+                        ),
+                    )
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("manual rediscover failed")
+                    errors["base"] = "rediscover_failed"
+                    async_create_notification(
+                        self.hass,
+                        "重新发现网关时出错，请查看日志。",
+                        title="Leelen LAN",
+                        notification_id=(
+                            f"leelen_lan_rediscover_{self.config_entry.entry_id}"
+                        ),
+                    )
+                finally:
+                    if ephemeral and coordinator is not None:
+                        try:
+                            coordinator.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+            elif user_input.get(CONF_RESYNC_DEVICES):
                 try:
                     data = self.hass.data.get(DOMAIN, {}).get(
                         self.config_entry.entry_id
@@ -367,11 +485,10 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                             title="Leelen LAN",
                             notification_id=f"leelen_lan_sync_{self.config_entry.entry_id}",
                         )
+                        return self.async_create_entry(title="", data={})
                 except Exception:  # noqa: BLE001
                     _LOGGER.exception("manual sync failed")
                     errors["base"] = "sync_failed"
-                else:
-                    return self.async_create_entry(title="", data={})
             else:
                 return self.async_create_entry(title="", data={})
 
@@ -379,7 +496,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             step_id="init",
             data_schema=vol.Schema(
                 {
+                    vol.Optional(CONF_GATEWAY_HOST, default=current_host): cv.string,
                     vol.Optional(CONF_RESYNC_DEVICES, default=False): bool,
+                    vol.Optional(CONF_REDISCOVER_GATEWAY, default=False): bool,
                     vol.Optional(CONF_RELOGIN, default=False): bool,
                 }
             ),

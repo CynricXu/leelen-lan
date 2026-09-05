@@ -1,0 +1,80 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "立林账号登录",
+        "description": "输入立林 / 小立管家 App 绑定的手机号，将发送登录短信验证码。",
+        "data": {
+          "phone": "手机号"
+        }
+      },
+      "code": {
+        "title": "短信验证码",
+        "description": "请输入发送至 {phone} 的验证码。",
+        "data": {
+          "code": "验证码"
+        }
+      },
+      "home": {
+        "title": "选择房屋",
+        "description": "选择要接入的房屋。下一步会自动：云端取网关 DID → 局域网发现（mDNS/端口扫描），无需手填 IP。",
+        "data": {
+          "group_id": "房屋"
+        }
+      },
+      "gateway": {
+        "title": "选择网关",
+        "description": "已自动发现 {count} 个网关，请选择要接入的一台。添加成功后会自动拉取空调/新风/地暖/温湿度实体。",
+        "data": {
+          "gateway_did": "网关"
+        }
+      }
+    },
+    "error": {
+      "sms_failed": "发送短信失败。请检查手机号，或稍后重试（部分环境可能需要图形验证码）。",
+      "login_failed": "登录失败，请检查验证码。",
+      "no_homes": "该账号下没有房屋。",
+      "no_gateway": "未在局域网找到网关。请确认 HA 与网关同一二层网络，且房屋下已绑定 2004 类网关后重试。",
+      "gateway_required": "请选择要接入的网关。",
+      "cannot_connect": "无法与网关完成局域网握手。"
+    },
+    "abort": {
+      "already_configured": "该房屋/网关已添加。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Leelen LAN 选项",
+        "description": "设备列表保存在本地。网关 DHCP 换 IP 后：可直接改「网关 IP」提交，或勾选「重新发现」。集成初始化失败时也可改 IP。token 过期时用「重新登录」。",
+        "data": {
+          "gateway_host": "网关 IP（已知新地址可直接填写并提交）",
+          "resync_devices": "立即从云端同步设备列表",
+          "rediscover_gateway": "重新发现网关（扫描局域网更新 IP）",
+          "relogin": "重新登录（短信）以刷新 token"
+        }
+      },
+      "relogin": {
+        "title": "重新登录",
+        "description": "发送短信验证码以刷新云端 token。设备列表已缓存时，局域网控制不依赖云端。",
+        "data": {
+          "phone": "手机号"
+        }
+      },
+      "relogin_code": {
+        "title": "短信验证码",
+        "description": "请输入发送至 {phone} 的验证码。",
+        "data": {
+          "code": "验证码"
+        }
+      }
+    },
+    "error": {
+      "sync_failed": "同步失败。若 token 过期请先重新登录再同步。",
+      "rediscover_failed": "未找到网关。请直接填写新 IP 提交，或确认 HA 能访问网关 TCP 49853 后再扫描。",
+      "rediscover_connect_failed": "已找到网关但连接失败，请稍后再试。",
+      "sms_failed": "发送短信失败。",
+      "login_failed": "登录失败，请检查验证码。"
+    }
+  }
+}
