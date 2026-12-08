@@ -55,11 +55,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             else:
                 raise err
         except Exception as err2:
-            coordinator.close()
+            await hass.async_add_executor_job(coordinator.close)
             raise ConfigEntryNotReady(f"初始化失败: {err2}") from err2
 
     if not coordinator.entities:
-        coordinator.close()
+        await hass.async_add_executor_job(coordinator.close)
         raise ConfigEntryNotReady(
             "本地无可用设备（中央空调/新风/地暖/温湿度），请在选项中同步设备列表"
         )

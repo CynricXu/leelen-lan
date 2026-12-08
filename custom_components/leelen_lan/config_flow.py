@@ -462,7 +462,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 finally:
                     if ephemeral and coordinator is not None:
                         try:
-                            coordinator.close()
+                            await self.hass.async_add_executor_job(
+                                coordinator.close
+                            )
                         except Exception:  # noqa: BLE001
                             pass
             elif user_input.get(CONF_RESYNC_DEVICES):
