@@ -33,10 +33,10 @@ Home Assistant 自定义集成，用于在局域网控制立林 / 小立管家 I
 
 ### 方式一：HACS（推荐）
 
-1. 打开 HACS → 右上角菜单 → **自定义仓库**
-2. 仓库地址填写本仓库 GitHub URL，类别选择 **Integration**
-3. 在 HACS 中搜索 **Leelen LAN** 并下载
-4. **重启 Home Assistant**
+1. 打开 HACS → 搜索 **Leelen LAN** → 下载
+2. **重启 Home Assistant**
+
+若暂时搜不到，可先添加自定义仓库：HACS → 右上角菜单 → **自定义仓库**，填入本仓库 GitHub URL，类别选 **Integration**，然后再搜索下载。
 
 ### 方式二：手动安装
 
