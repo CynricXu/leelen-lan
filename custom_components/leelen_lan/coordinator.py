@@ -112,6 +112,29 @@ def _parse_fiid_map(resp: Optional[dict]) -> dict[int, dict[str, Any]]:
     return {}
 
 
+def _read_resp_fiid_map(
+    resp: Optional[dict], ent: "LogicEntity"
+) -> dict[int, dict[str, Any]]:
+    """read 回包是 list，需按 did/siid 过滤。"""
+    fiid_map = _parse_fiid_map(resp)
+    params = (resp or {}).get("params") or {}
+    payload = params.get("payload") if isinstance(params, dict) else None
+    if isinstance(payload, dict):
+        rows = payload.get("params")
+        if isinstance(rows, list):
+            fiid_map = {}
+            for row in rows:
+                if (
+                    isinstance(row, dict)
+                    and row.get("did") == ent.did
+                    and int(row.get("siid") or -1) == ent.siid
+                ):
+                    fiid_map.update(
+                        _parse_fiid_map_from_list(row.get("fiids") or [])
+                    )
+    return fiid_map
+
+
 def _notify_identity(msg: dict[str, Any]) -> tuple[str, int] | None:
     params = msg.get("params") or {}
     payload = params.get("payload") if isinstance(params, dict) else None
@@ -676,6 +699,7 @@ class LeelenLanCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         fiid_map = _parse_fiid_map(msg)
         if not fiid_map:
             return
+        _LOGGER.debug("notify %s siid=%s fiids=%s", did, siid, fiid_map)
 
         matched = [
             e
@@ -707,29 +731,28 @@ class LeelenLanCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             resp = sess.read_fiids(
                 device_did=ent.did, siid=ent.siid, fiids=list(ent.fiids)
             )
-        fiid_map = _parse_fiid_map(resp)
-        # read 回包是 list，需按 did/siid 过滤
-        params = (resp or {}).get("params") or {}
-        payload = params.get("payload") if isinstance(params, dict) else None
-        if isinstance(payload, dict):
-            rows = payload.get("params")
-            if isinstance(rows, list):
-                fiid_map = {}
-                for row in rows:
-                    if (
-                        isinstance(row, dict)
-                        and row.get("did") == ent.did
-                        and int(row.get("siid") or -1) == ent.siid
-                    ):
-                        fiid_map.update(
-                            _parse_fiid_map_from_list(row.get("fiids") or [])
-                        )
+        fiid_map = _read_resp_fiid_map(resp, ent)
         merged: dict[str, Any] = {}
         for fiid in ent.fiids:
             val = fiid_map.get(fiid) or {}
             merged.update(val)
         merged["_fiids"] = fiid_map
         return merged
+
+    def read_optional_fiids(
+        self, ent: LogicEntity, fiids: list[int]
+    ) -> dict[int, dict[str, Any]]:
+        """读取可能不被支持的 fiid；失败只返回空，不触发重连。"""
+        with self._lock:
+            sess = self._session
+        if sess is None:
+            return {}
+        try:
+            resp = sess.read_fiids(device_did=ent.did, siid=ent.siid, fiids=fiids)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("optional read %s %s failed: %s", ent.did, fiids, err)
+            return {}
+        return _read_resp_fiid_map(resp, ent)
 
     def control(
         self,
@@ -851,7 +874,25 @@ class LeelenLanCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             for ent in active:
                 key = self.state_key(ent)
                 try:
-                    data[key] = self.read_entity_state(ent)
+                    new_state = self.read_entity_state(ent)
+                    read_fiids = dict(new_state.get("_fiids") or {})
+                    # 空调回风温度（16641）：部分机型可能不支持，单独读且失败不影响主状态
+                    if ent.kind == "climate_ac":
+                        time.sleep(0.03)
+                        read_fiids.update(self.read_optional_fiids(ent, [FIID_TEMP]))
+                    if not read_fiids:
+                        # 读取无回包时保留已有状态，避免清空推送数据
+                        _LOGGER.debug("read %s returned nothing; keep existing state", key)
+                        continue
+                    old = data.get(key) or {}
+                    fiids = dict(old.get("_fiids") or {})
+                    fiids.update(read_fiids)
+                    state = dict(old)
+                    for val in read_fiids.values():
+                        if isinstance(val, dict):
+                            state.update(val)
+                    state["_fiids"] = fiids
+                    data[key] = state
                     time.sleep(0.03)
                 except Exception as err:  # noqa: BLE001
                     errors += 1

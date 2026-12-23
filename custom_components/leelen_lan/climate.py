@@ -24,6 +24,7 @@ from .const import (
     DOMAIN,
     FIID_AC,
     FIID_FLOOR,
+    FIID_TEMP,
     SPEED_HIGH,
     SPEED_LOW,
     SPEED_MID,
@@ -102,6 +103,20 @@ class _BaseClimate(CoordinatorEntity[LeelenLanCoordinator], ClimateEntity):
     @property
     def _state(self) -> dict[str, Any]:
         return self.coordinator.get_state(self._ent)
+
+    @property
+    def current_temperature(self) -> Optional[float]:
+        fiids = self._state.get("_fiids") or {}
+        val = fiids.get(FIID_TEMP) or {}
+        for k in ("temp", "value"):
+            raw = val.get(k)
+            if raw is None:
+                continue
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                return None
+        return None
 
     async def _ctrl(self, **kwargs: Any) -> None:
         # 控制回包本身是 notifyFIIDS，由长连接回调更新状态，无需全量轮询
